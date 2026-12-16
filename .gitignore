@@ -1,0 +1,17 @@
+# Ignore macOS system files
+.DS_Store
+**/.DS_Store
+
+# Ignore Python bytecode directories
+__pycache__/
+**/__pycache__/
+*.pyc
+
+# Local Python environment and settings
+.venv/
+.env
+.env.*
+!.env.example
+
+# User uploads and generated images
+/NST_Code/static/uploads/
