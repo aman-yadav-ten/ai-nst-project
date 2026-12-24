@@ -1,144 +1,87 @@
 import os
+from base64 import b64encode
+from io import BytesIO
 from pathlib import Path
 from secrets import token_hex
-from uuid import uuid4
 
-import torch
-from flask import Flask, render_template, request, send_from_directory
+from flask import Flask, jsonify, render_template, request, send_from_directory
 from flask_wtf import FlaskForm
-from flask_bootstrap import Bootstrap
-from werkzeug.utils import secure_filename
-from wtforms import FileField, SubmitField, FloatField, HiddenField
-from PIL import Image
-from torchvision import transforms
+from flask_wtf.file import FileField
+from PIL import Image, UnidentifiedImageError
+from wtforms import FloatField, SubmitField
 
-from utils.models import VGGEncoder, Decoder
-from utils.utils import adaptive_instance_normalization
+if __package__:
+    from .inference import style_transfer
+else:
+    from inference import style_transfer
 
 
 APP_DIR = Path(__file__).resolve().parent
+MAX_IMAGE_PIXELS = 24_000_000
+IMAGE_FORMATS = {'PNG': 'png', 'JPEG': 'jpeg'}
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY') or token_hex(32)
+app.config['MAX_CONTENT_LENGTH'] = 4 * 1024 * 1024
 app.config['UPLOAD_FOLDER'] = Path(os.environ.get('NST_UPLOAD_FOLDER', APP_DIR / 'static' / 'uploads')).resolve()
-app.config['ALLOWED_EXTENSIONS'] = {'png', 'jpg', 'jpeg'}
-Bootstrap(app)
 
-app.config['UPLOAD_FOLDER'].mkdir(parents=True, exist_ok=True)
 
 class UploadForm(FlaskForm):
     content = FileField('Content Image')
     style = FileField('Style Image')
-    content_path = HiddenField()
-    style_path = HiddenField()
     alpha = FloatField('Alpha', default=1.0)
     submit = SubmitField('Transfer Style')
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-encoder = VGGEncoder(APP_DIR / 'vgg_normalised.pth').to(device)
-decoder = Decoder()
-decoder_path = APP_DIR / 'experiment' / 'final_exp' / 'decoder_final.pth'
-decoder.load_state_dict(torch.load(decoder_path, map_location='cpu', weights_only=True))
-decoder.to(device)
-
-encoder.eval()
-decoder.eval()
-
-def allowed_file(filename):
-    return '.' in filename and \
-           filename.rsplit('.', 1)[1].lower() in app.config['ALLOWED_EXTENSIONS']
-
-def save_or_reuse_upload(upload, previous_filename):
-    upload_dir = app.config['UPLOAD_FOLDER']
-    if upload and upload.filename:
-        if not allowed_file(upload.filename):
-            return None
-        extension = upload.filename.rsplit('.', 1)[1].lower()
-        filename = f'{uuid4().hex}.{extension}'
-        upload.save(upload_dir / filename)
-        return filename
-
-    if (previous_filename and previous_filename == secure_filename(previous_filename)
-            and allowed_file(previous_filename) and (upload_dir / previous_filename).is_file()):
-        return previous_filename
-    return None
-
-def style_transfer(content_image, style_image, encoder, decoder, alpha, device):
-    content_transform = transforms.Compose([
-        transforms.Resize(512),
-        transforms.ToTensor()
-    ])
-
-    style_transform = transforms.Compose([
-        transforms.Resize(512),
-        transforms.ToTensor()
-    ])
-    content_image = content_transform(content_image).unsqueeze(0).to(device)
-    style_image = style_transform(style_image).unsqueeze(0).to(device)
-
-    with torch.no_grad():
-        content_feats = encoder(content_image, is_test=True)
-        style_feats = encoder(style_image, is_test=True)
-
-        stylized_feats = adaptive_instance_normalization(content_feats, style_feats)
-
-        stylized_feats = alpha * stylized_feats + (1 - alpha) * content_feats
-
-        stylized_image = decoder(stylized_feats)
-
-    return stylized_image
+def result_response(form, result=None, error=None, status=200):
+    if request.accept_mimetypes.best_match(['text/html', 'application/json']) == 'application/json':
+        return jsonify(result=result, error=error), status
+    return render_template('index.html', form=form, result=result, error=error), status
 
 
-def save_image(image, path):
-    image = image.cpu().clone()
-    image = image.squeeze(0)
-    image = image.clamp(0, 1)
-    image = transforms.ToPILImage()(image)
-    image.save(path)
+def read_image(upload):
+    with Image.open(upload.stream, formats=list(IMAGE_FORMATS)) as image:
+        if image.width * image.height > MAX_IMAGE_PIXELS:
+            raise ValueError('Image exceeds pixel limit')
+        return image.convert('RGB'), image.format
 
+
+@app.errorhandler(413)
+def upload_too_large(_error):
+    return result_response(UploadForm(formdata=None), error='Both images together must be under 4 MiB.', status=413)
 
 
 @app.route('/', methods=['GET', 'POST'])
 def index():
     form = UploadForm()
-    result_image = None
-    content_filename = None
-    style_filename = None
-    error = None
+    if request.method == 'GET':
+        return result_response(form)
 
-    if form.validate_on_submit():
-        content_filename = save_or_reuse_upload(form.content.data, form.content_path.data)
-        style_filename = save_or_reuse_upload(form.style.data, form.style_path.data)
-        form.content_path.data = content_filename
-        form.style_path.data = style_filename
+    if not form.validate_on_submit():
+        return result_response(form, error='Could not submit the form. Please reload the page and try again.', status=400)
+    if not (form.content.data and form.style.data):
+        return result_response(form, error='Please select a PNG or JPEG for both images.', status=400)
+    if not (0 <= form.alpha.data <= 1):
+        return result_response(form, error='Style strength must be between 0 and 1.', status=400)
 
-        if content_filename and style_filename:
-            upload_dir = app.config['UPLOAD_FOLDER']
+    try:
+        content_image, image_format = read_image(form.content.data)
+        style_image, _ = read_image(form.style.data)
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
+        return result_response(form, error='Use PNG or JPEG images up to 24 megapixels each.', status=400)
 
-            try:
-                with Image.open(upload_dir / content_filename) as image:
-                    content_image = image.convert('RGB')
-                with Image.open(upload_dir / style_filename) as image:
-                    style_image = image.convert('RGB')
+    try:
+        stylized_image = style_transfer(content_image, style_image, form.alpha.data)
+        buffer = BytesIO()
+        stylized_image.save(buffer, format=image_format)
+    except Exception:
+        app.logger.exception('Style transfer failed')
+        return result_response(form, error='Could not transfer the style. Please try again.', status=500)
 
-                alpha = float(form.alpha.data)
-                stylized_image = style_transfer(content_image, style_image, encoder, decoder, alpha, device)
-
-                result_image = f'stylized_{uuid4().hex}{Path(content_filename).suffix}'
-                save_image(stylized_image, upload_dir / result_image)
-
-            except Exception:
-                app.logger.exception('Style transfer failed')
-                result_image = None
-                error = 'Could not transfer the style. Please check your images and try again.'
-        else:
-            error = 'Please select a PNG or JPEG for both images.'
-    elif request.method == 'POST':
-        error = 'Could not submit the form. Please reload the page and try again.'
-
-    return render_template('index.html', form=form, result_image=result_image, content_image=content_filename,
-                           style_image=style_filename, error=error)
+    extension = IMAGE_FORMATS[image_format]
+    encoded = b64encode(buffer.getvalue()).decode('ascii')
+    result = {'url': f'data:image/{extension};base64,{encoded}', 'filename': f'stylized.{extension}'}
+    return result_response(form, result=result)
 
 
 @app.route('/uploads/<filename>')
@@ -152,5 +95,4 @@ def send_example(filename):
 
 
 if __name__ == '__main__':
-    from werkzeug.serving import run_simple
-    run_simple('127.0.0.1', 5000, app)
+    app.run(port=5000)

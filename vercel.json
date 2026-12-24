@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "flask",
+  "functions": {
+    "app.py": {
+      "excludeFiles": "{Demo_IO_Images/**,code.ipynb,NST_Code/{.vscode/**,content_data/**,style_data/**,experiment/final_exp/sample_iter_*.png,**/*.pth}}"
+    }
+  }
+}

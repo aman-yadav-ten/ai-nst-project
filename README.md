@@ -1,6 +1,6 @@
 # Neural Style Transfer
 
-Upload a content image and a style image to generate a stylized result with AdaIN. The Flask app loads the model weights included in `NST_Code`.
+Upload a content image and a style image to generate a stylized result with AdaIN. The Flask app runs the exported model at `NST_Code/experiment/final_exp/adain.onnx` on the CPU.
 
 ## Run locally
 
@@ -15,12 +15,25 @@ python NST_Code/app.py
 
 Open http://127.0.0.1:5000.
 
-## Deploy
+## Deploy to Vercel
 
-Configure your Python host to use Python 3.12 and install dependencies with `python -m pip install -r requirements.txt`. Set a persistent random `SECRET_KEY` in the host's environment. Set `NST_UPLOAD_FOLDER` to an absolute writable path if you use a separate volume for uploads and results.
+Use the repository root as the Vercel Root Directory and select the Flask framework preset. Leave the Install Command, Build Command, and Output Directory at their defaults. `.python-version` selects Python 3.12 and the root `app.py` exposes the Flask application. Vercel installs the CPU inference dependencies from `requirements.txt`.
 
-Use the root `Procfile` or set its web command as your start command. The host supplies `PORT`.
+Set a persistent random `SECRET_KEY` in the Vercel environments that serve the upload form. Flask uses it to validate the form across function instances. Inference returns the result in the same request, and the browser keeps the selected images available for another transfer. Each image can be up to 24 megapixels, and the combined upload request must be under 4 MiB. The model processes images at up to 512 pixels on the longest side.
+
+## Deploy with Gunicorn
+
+Use Python 3.12, install `requirements.txt`, and set a persistent random `SECRET_KEY`. Start from the repository root using the `Procfile` or the command below. The host supplies `PORT`.
 
 ```sh
-gunicorn --chdir NST_Code --bind 0.0.0.0:$PORT --timeout 120 app:app
+gunicorn --bind 0.0.0.0:$PORT --timeout 120 app:app
+```
+
+## Export the trained model
+
+Use the training dependencies to regenerate the ONNX model after updating the checkpoints. The export reads `vgg_normalised.pth` and `decoder_final.pth` from `NST_Code` and writes the model the Flask app uses.
+
+```sh
+python -m pip install -r requirements-training.txt
+python -m NST_Code.export_onnx
 ```
